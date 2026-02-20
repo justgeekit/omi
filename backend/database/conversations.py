@@ -770,3 +770,72 @@ def get_last_completed_conversation(uid: str) -> Optional[dict]:
     conversations = [doc.to_dict() for doc in query.stream()]
     conversation = conversations[0] if conversations else None
     return conversation
+
+
+def migrate_conversations(prev_uid: str, new_uid: str):
+    """
+    Migrate all conversations from one user to another, re-keying encryption if needed.
+    Enhanced-protected data is decrypted with the source key and re-encrypted with the target key.
+    Standard-protected data is copied as-is.
+    Returns the count of migrated conversations.
+    """
+    print(f'Migrating conversations from {prev_uid} to {new_uid}')
+
+    prev_user_ref = db.collection('users').document(prev_uid)
+    prev_conversations_ref = prev_user_ref.collection(conversations_collection)
+    new_user_ref = db.collection('users').document(new_uid)
+    new_conversations_ref = new_user_ref.collection(conversations_collection)
+
+    conversations_to_migrate = [doc for doc in prev_conversations_ref.stream()]
+
+    if not conversations_to_migrate:
+        print(f'No conversations to migrate for user {prev_uid}')
+        return 0
+
+    batch = db.batch()
+    batch_count = 0
+
+    for doc in conversations_to_migrate:
+        conversation_data = doc.to_dict()
+        source_level = conversation_data.get('data_protection_level', 'standard')
+
+        if source_level == 'enhanced':
+            # Decrypt with source key then re-encrypt with target key
+            plain_data = _prepare_conversation_for_read(conversation_data, prev_uid)
+            segments = plain_data.get('transcript_segments', [])
+            prepared = _prepare_conversation_for_write({'transcript_segments': segments}, new_uid, 'standard')
+            conversation_data['transcript_segments'] = prepared.get('transcript_segments', segments)
+            conversation_data['transcript_segments_compressed'] = prepared.get('transcript_segments_compressed', False)
+            conversation_data['data_protection_level'] = 'standard'
+
+        new_conv_ref = new_conversations_ref.document(doc.id)
+        batch.set(new_conv_ref, conversation_data)
+        batch_count += 1
+
+        if batch_count >= 450:
+            batch.commit()
+            batch = db.batch()
+            batch_count = 0
+
+        # Migrate photos subcollection
+        photos_ref = prev_user_ref.collection(conversations_collection).document(doc.id).collection('photos')
+        for photo_doc in photos_ref.stream():
+            photo_data = photo_doc.to_dict()
+            photo_level = photo_data.get('data_protection_level', 'standard')
+            if photo_level == 'enhanced':
+                plain_photo = _prepare_photo_for_read(photo_data, prev_uid)
+                photo_data = _prepare_photo_for_write(plain_photo, new_uid, 'standard')
+            new_photo_ref = new_conv_ref.collection('photos').document(photo_doc.id)
+            batch.set(new_photo_ref, photo_data)
+            batch_count += 1
+            if batch_count >= 450:
+                batch.commit()
+                batch = db.batch()
+                batch_count = 0
+
+    if batch_count > 0:
+        batch.commit()
+
+    count = len(conversations_to_migrate)
+    print(f'Migrated {count} conversations from {prev_uid} to {new_uid}')
+    return count

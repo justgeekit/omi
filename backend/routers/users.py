@@ -5,6 +5,7 @@ import hashlib
 import os
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from firebase_admin import auth as firebase_auth
 from pydantic import BaseModel
 
 from database import (
@@ -63,6 +64,10 @@ class BatchMigrationRequest(BaseModel):
     requests: List[MigrationRequest]
 
 
+class MergeAccountRequest(BaseModel):
+    source_token: str
+
+
 @router.get('/v1/users/profile', tags=['v1'])
 def get_user_profile_endpoint(uid: str = Depends(auth.get_current_user_uid)):
     """Gets the full user profile, including data protection and migration status."""
@@ -82,6 +87,47 @@ def delete_account(uid: str = Depends(auth.get_current_user_uid)):
     except Exception as e:
         print('delete_account', str(e))
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post('/v1/users/merge-account', tags=['v1'])
+def merge_account(request: MergeAccountRequest, target_uid: str = Depends(auth.get_current_user_uid)):
+    """
+    Merges all data from a source account (e.g. a free plan account) into the current authenticated
+    account (the target, e.g. a paid account).
+
+    The caller must provide a valid Firebase ID token for the source account to prove ownership.
+    All conversations, memories, and chat messages are copied from the source account into the
+    target account. Encrypted data is decrypted with the source account's key and stored as
+    standard-protection in the target account; the user may re-enable enhanced protection
+    afterwards via the data-protection migration flow.
+    """
+    # Verify the source token and extract its uid
+    try:
+        decoded = firebase_auth.verify_id_token(request.source_token)
+        source_uid = decoded['uid']
+    except Exception as e:
+        print(f'merge_account: invalid source token: {e}')
+        raise HTTPException(status_code=401, detail='Invalid source account token')
+
+    if source_uid == target_uid:
+        raise HTTPException(status_code=400, detail='Source and target accounts must be different')
+
+    try:
+        conversations_count = conversations_db.migrate_conversations(source_uid, target_uid)
+        memories_count = memories_db.migrate_memories(source_uid, target_uid)
+        chats_count = chat_db.migrate_chats(source_uid, target_uid)
+    except Exception as e:
+        print(f'merge_account error: {e}')
+        raise HTTPException(status_code=500, detail=f'Account merge failed: {str(e)}')
+
+    return {
+        'status': 'ok',
+        'merged': {
+            'conversations': conversations_count,
+            'memories': memories_count,
+            'chats': chats_count,
+        },
+    }
 
 
 @router.patch('/v1/users/geolocation', tags=['v1'])

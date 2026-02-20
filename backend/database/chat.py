@@ -413,3 +413,48 @@ def migrate_chats_level_batch(uid: str, message_doc_ids: List[str], target_level
         batch.update(doc_snapshot.reference, update_data)
 
     batch.commit()
+
+
+def migrate_chats(prev_uid: str, new_uid: str):
+    """
+    Migrate all chat messages from one user to another, re-keying encryption if needed.
+    Enhanced-protected messages are decrypted with the source key and stored as standard in the target.
+    Returns the count of migrated messages.
+    """
+    print(f'Migrating chats from {prev_uid} to {new_uid}')
+
+    prev_messages_ref = db.collection('users').document(prev_uid).collection('messages')
+    new_messages_ref = db.collection('users').document(new_uid).collection('messages')
+
+    messages_to_migrate = [doc for doc in prev_messages_ref.stream()]
+
+    if not messages_to_migrate:
+        print(f'No chat messages to migrate for user {prev_uid}')
+        return 0
+
+    batch = db.batch()
+    batch_count = 0
+
+    for doc in messages_to_migrate:
+        message_data = doc.to_dict()
+        source_level = message_data.get('data_protection_level', 'standard')
+
+        if source_level == 'enhanced':
+            message_data = _prepare_message_for_read(message_data, prev_uid)
+            message_data['data_protection_level'] = 'standard'
+
+        new_msg_ref = new_messages_ref.document(doc.id)
+        batch.set(new_msg_ref, message_data)
+        batch_count += 1
+
+        if batch_count >= 450:
+            batch.commit()
+            batch = db.batch()
+            batch_count = 0
+
+    if batch_count > 0:
+        batch.commit()
+
+    count = len(messages_to_migrate)
+    print(f'Migrated {count} chat messages from {prev_uid} to {new_uid}')
+    return count
